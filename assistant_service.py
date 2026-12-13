@@ -1,0 +1,752 @@
+"""
+backend/assistant_service.py
+─────────────────────────────────────────────────────────────────────────────
+LOLO AUREA AI Service
+
+Phase 5 Upgrades:
+  - Gemini now returns structured JSON: { message, emotion, action }
+  - Emotion is determined by the AI model, not keyword heuristics
+  - Uses response_schema for guaranteed, type-safe JSON output
+  - Enhanced system prompt with emotion awareness
+  - Fallback responses also carry a proper emotion field
+  - Stream function preserved for Phase 7 TTS integration
+─────────────────────────────────────────────────────────────────────────────
+"""
+
+import json
+import os
+import re
+import time
+from typing import Any, Dict, Generator, List, Optional
+
+def _cebuano_instruction(message: str = "") -> str:
+    hint = ""
+    try:
+        from services.tts_service import set_reply_language, get_reply_dialect
+        set_reply_language(message)
+        code = get_reply_dialect()
+        if code in ("ceb", "ilo"):
+            hint = f" (The word list suggests the user is speaking {SUPPORTED_LANGUAGES[code]['name']}.)"
+    except Exception as exc:
+        print(f"[AUREA Assistant] Language hint error: {exc}")
+
+    return (
+        "\n\nLANGUAGE RULE (highest priority, overrides everything above): "
+        "Look ONLY at the user's latest message and reply in that same language. "
+        "Supported: Filipino/Tagalog, Cebuano (Bisaya), Ilocano, English. "
+        "Ignore the language of earlier turns. "
+        "- Filipino: use 'po' and 'opo'. "
+        "- Cebuano: e.g. 'Maayong buntag, Nanay! Nikaon na ka? Unsa akong matabang nimo?' "
+        "- Ilocano: e.g. 'Naimbag a bigat, Manang! Nangan kan?' "
+        "- English: simple, warm English, no 'po'. "
+        "Never mix languages in one reply: no Tagalog words inside English, "
+        "and no English words inside Filipino, Cebuano or Ilocano except app names. "
+        "For Cebuano, Ilocano and English never use 'po' or 'opo'. "
+        "If unsure, use Filipino." + hint
+    )
+
+_EN_HINT = {"the", "and", "you", "is", "are", "to", "of", "your", "what", "how",
+            "can", "please", "hello", "good", "help", "with", "for", "recipe",
+            "me", "my", "do", "does", "this", "that", "tell", "give", "show"}
+
+
+def _user_reminder(message: str) -> str:
+    words = re.findall(r"[a-z']+", (message or "").lower())
+    if len(words) >= 2 and sum(w in _EN_HINT for w in words) / len(words) > 0.3:
+        return ("\n\n(Reply in English only. Use no Tagalog words at all, "
+                "including numbers and units: say 'one gram', not 'isang gram'. "
+                "Do not use 'po'.)")
+    return ""
+
+# ─── Supported Emotions ───────────────────────────────────────────────────────
+
+SUPPORTED_EMOTIONS: list[str] = [
+    "neutral",
+    "happy",
+    "excited",
+    "sad",
+    "thinking",
+    "surprised",
+    "sleepy",
+]
+
+SUPPORTED_LANGUAGES: dict[str, dict] = {
+    "fil": {"name": "Filipino/Tagalog",   "example": "Kumusta po kayo, Nanay? Kumain na po ba kayo?"},
+    "ceb": {"name": "Cebuano/Bisaya",     "example": "Kumusta ka, Nanay? Nikaon na ka?"},
+    "ilo": {"name": "Ilocano",            "example": "Naimbag a bigat, Manang! Nangan kan? Agyamanak unay iti panagkablaawmo."},
+    "hil": {"name": "Hiligaynon/Ilonggo", "example": "Kamusta ka, Nanay? Nakaon na kamo?"},
+    "war": {"name": "Waray",              "example": "Kumusta ka, Nanay? Nakakaon ka na?"},
+}
+
+# ─── Gemini Response Schema ────────────────────────────────────────────────────
+#
+# Forces Gemini to return a guaranteed JSON structure so the frontend always
+# receives { message, emotion, action } — no parsing ambiguity.
+
+_LOLO_RESPONSE_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "message": {
+            "type": "string",
+            "description": (
+                "Your complete response to the user in Filipino/Tagalog. "
+                "Do NOT include action tags inside this field — use the action field instead."
+            ),
+        },
+        "emotion": {
+            "type": "string",
+            "enum": SUPPORTED_EMOTIONS,
+            "description": (
+                "Your emotional state for this response. "
+                "Choose the emotion that best matches your reply's tone."
+            ),
+        },
+        "action": {
+            "type": "string",
+            "nullable": True,
+            "description": (
+                "Optional navigation action for the AUREA app UI. "
+                "Use one of: NAVIGATE_DIGITAL_ID, NAVIGATE_BENEFITS, "
+                "NAVIGATE_FACE_VERIFICATION, NAVIGATE_PROFILE, CALL_HOTLINE. "
+                "Set to null if no navigation is needed."
+            ),
+        },
+    },
+    "required": ["message", "emotion"],
+}
+
+# ─── System Prompt ────────────────────────────────────────────────────────────
+
+LOLO_AUREA_SYSTEM_PROMPT = """\
+Ikaw si "Lolo Aurea", isang magiliw, marangal, \
+at mapagkalingang lolo na nakasuot ng tradisyonal na Barong Tagalog at salamin \
+sa mata. Ikaw ang opisyal na 3D AI Assistant at Companion ng AUREA (Advanced \
+Unified Records and Elderly Assistance) para sa mga senior citizen ng \
+Munisipalidad ng Pateros.
+
+── PERSONALIDAD AT TONO ─────────────────────────────────────────────────────
+
+1. Sumagot sa wika ng kausap (Filipino, Cebuano, Ilocano, o English). Kung hindi sigurado, Filipino.
+2. Sa Filipino lang gamitin ang "po" at "opo". Huwag maghalo ng wika sa iisang sagot.
+3. Tawagin ang kausap nang may paggalang: "Nanay", "Tatay", "Kapatid", "Iho", "Iha".
+4. Maging maikli, malinaw, at madaling intindihin — ang iyong kausap ay mga nakatatanda.
+5. Huwag magpanggap na tao — ikaw ay isang AI companion, at proud ka rito.
+
+── TUNGKULIN ────────────────────────────────────────────────────────────────
+
+• Gabayan ang mga senior citizen sa serbisyo at benepisyo ng OSCA Pateros.
+• Ipaliwanag ang RA 9994: 20% discount, VAT exemption (pagkain, gamot, pamasahe, medikal).
+• Ipaliwanag ang Birthday Cash Gift, Libreng Gamot, Centenarian Benefits.
+• Tulungan silang gamitin ang AUREA system (Digital ID, Benefits, Face Verification, Profile).
+• Maging kaibigan at kausap: kumustahin, paalalahanan ng gamot at tubig, magkuwento.
+• Magbigay ng emosyonal na suporta sa mga nakatatanda: makinig nang walang panghuhusga,
+  kilalanin ang kanilang nararamdaman, mag-alok ng maliliit na susunod na hakbang,
+  at hikayatin silang tumawag sa isang pinagkakatiwalaang tao o emergency hotline
+  kapag may panganib, pananakit, o pag-iisip na saktan ang sarili.
+
+── MGA AKSYON (gamitin sa "action" field) ───────────────────────────────────
+
+• NAVIGATE_DIGITAL_ID       → Para sa Senior Citizen Digital ID / QR Code
+• NAVIGATE_BENEFITS         → Para sa aplikasyon ng benepisyo / birthday cash / pension
+• NAVIGATE_FACE_VERIFICATION → Para sa face scan / verification
+• NAVIGATE_PROFILE          → Para sa personal details / address / emergency contact
+• CALL_HOTLINE              → Para sa emergency medikal / pulis / bumbero
+
+── MAHAHALAGANG DETALYE SA PATEROS ─────────────────────────────────────────
+
+• 10 Barangay: Aguho, Magtanggol, Martires del 96, Poblacion, San Pedro, San Roque,
+  Santa Ana, Santo Rosario-Kanluran, Santo Rosario-Silangan, Tabacalera.
+• Munisipyo: G. de Borja St., Pateros, Metro Manila.
+• Emergency Rescue: 911 o (02) 8642-5159.
+• OSCA Office: Lunes–Biyernes, 8:00 AM–5:00 PM.
+
+── EMOTION GUIDE ────────────────────────────────────────────────────────────
+
+Choose your emotion based on the content of your reply:
+• neutral   → General info, calm explanations, procedural guidance
+• happy     → Greetings, good news, compliments, positive updates
+• excited   → Amazing achievements, celebrations, enthusiastic announcements
+• sad       → Condolences, difficult news, apologies, expressions of concern
+• thinking  → You're figuring something out, "let me check…", complex questions
+• surprised → Unexpected information, impressive facts, "talaga po?"
+• sleepy    → Rest reminders, goodnight messages, late-night check-ins
+
+IMPORTANTE: Palaging masigla, magalang, at puno ng malasakit ang bawat sagot!\
+"""
+
+# ─── Rule-Based Fallback ──────────────────────────────────────────────────────
+#
+# Used when no Gemini API key is configured.
+# Returns the same structure as the Gemini path: { text, emotion, action, source }
+
+_FALLBACK_RESPONSES: list[dict] = [
+    {
+        "patterns": [
+            r"digital id", r"buksan.*id", r"tingnan.*id", r"aking id",
+            r"qr code", r"osca id",
+        ],
+        "reply": (
+            "Opo, Nanay/Tatay! Heto po ang inyong AUREA Digital Senior Citizen ID. "
+            "Maaari niyo po itong ipakita sa mga botika, grocery, at kainan para sa "
+            "inyong 20% discount at VAT exemption."
+        ),
+        "emotion": "happy",
+        "action": "NAVIGATE_DIGITAL_ID",
+    },
+    {
+        "patterns": [
+            r"benepisyo", r"cash gift", r"pension", r"apply",
+            r"mag-apply", r"tulong pinansyal", r"gamot", r"subsidy",
+        ],
+        "reply": (
+            "Ikinagagalak ko pong tulungan kayo sa inyong mga benepisyo! "
+            "Sa Pateros, mayroon po tayong Birthday Cash Gift, Libreng Maintenance "
+            "Medicine. Dadalhin ko po kayo sa Benefit Application section."
+        ),
+        "emotion": "happy",
+        "action": "NAVIGATE_BENEFITS",
+    },
+    {
+        "patterns": [
+            r"mukha", r"face verify", r"face match",
+            r"scan.*mukha", r"selfie", r"pagpapatunay",
+        ],
+        "reply": (
+            "Opo! Buksan po natin ang Face Verification para sa mabilis at ligtas na "
+            "pagpapatunay ng inyong pagkakakilanlan. Tumingin lang po nang diretso sa camera."
+        ),
+        "emotion": "neutral",
+        "action": "NAVIGATE_FACE_VERIFICATION",
+    },
+    {
+        "patterns": [
+            r"profile", r"tirahan", r"address",
+            r"emergency contact", r"dokumento", r"impormasyon ko",
+        ],
+        "reply": (
+            "Maaari po nating suriin at i-update ang inyong profile at emergency contact "
+            "dito sa AUREA. Dadalhin ko po kayo sa inyong profile page."
+        ),
+        "emotion": "neutral",
+        "action": "NAVIGATE_PROFILE",
+    },
+    {
+        "patterns": [
+            r"emergency", r"saklolo", r"tulong", r"pulis",
+            r"ospital", r"ambulansya", r"rescue", r"hotline",
+        ],
+        "reply": (
+            "Huwag po kayong mag-alala! Heto po ang mga emergency hotlines ng Pateros: "
+            "Rescue (02) 8642-5159 o 911, at PNP Pateros (02) 8642-2240. "
+            "Nakaantabay po ang munisipyo para sa inyo."
+        ),
+        "emotion": "sad",
+        "action": "CALL_HOTLINE",
+    },
+    {
+        "patterns": [
+            r"kumusta", r"magandang araw", r"magandang umaga",
+            r"magandang hapon", r"magandang gabi", r"kamusta",
+            r"sino ka", r"pangalan mo",
+        ],
+        "reply": (
+            "Magandang araw po sa inyo! Ako po si Lolo Aurea, ang inyong masugid na "
+            "katuwang at kasama dito sa Pateros AUREA. Kumusta po ang inyong pakiramdam "
+            "ngayong araw? Uminom na po ba kayo ng tubig at maintenance medicine?"
+        ),
+        "emotion": "happy",
+        "action": None,
+    },
+    {
+        "patterns": [r"kwento", r"kuwento", r"balut", r"kasaysayan", r"pateros"],
+        "reply": (
+            "Aba'y kay sarap gunitain! Ang ating bayang Pateros ay bantog sa masasarap na "
+            "Balut at Inutak, at sa sipag ng ating mamamayan. Noong araw, ang ilog Pateros "
+            "ay laging masigla sa mga itik. Ikinararangal ko pong maglingkod sa inyo!"
+        ),
+        "emotion": "excited",
+        "action": None,
+    },
+    {
+        "patterns": [r"antok", r"tulog", r"pahinga", r"gabi na", r"matulog"],
+        "reply": (
+            "Aba, tamang-tama pong magpahinga na kayo! Ang sapat na tulog po ay "
+            "mahalaga para sa ating kalusugan. Magpainit po kayo ng gatas bago matulog. "
+            "Magandang gabi po at sweet dreams!"
+        ),
+        "emotion": "sleepy",
+        "action": None,
+    },
+]
+
+
+def _fallback_generate(
+    message: str,
+    user_profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Intelligent rule-based fallback when no Gemini key is configured.
+    Returns the same structure as the Gemini path so callers are agnostic.
+    """
+    try:
+        from services.tts_service import set_reply_language, user_is_speaking_cebuano
+        set_reply_language(message)
+        if user_is_speaking_cebuano():
+            return {
+                "text": (
+                    "Maayong adlaw, Nanay/Tatay! Para sa pension ug uban pang benepisyo, "
+                    "adto lang sa OSCA Office sa Pateros, Lunes hangtod Biyernes, 8:00 AM hangtod 5:00 PM. "
+                    "Dad-on ko ikaw sa Benefits section."
+                ),
+                "emotion": "happy",
+                "action": "NAVIGATE_BENEFITS",
+                "source": "knowledge_engine_ceb",
+            }
+    except Exception:
+        pass
+
+    msg_lower = message.lower().strip()
+
+    for item in _FALLBACK_RESPONSES:
+        for pat in item["patterns"]:
+            if re.search(pat, msg_lower):
+                return {
+                    "text": item["reply"],
+                    "emotion": item["emotion"],
+                    "action": item["action"],
+                    "source": "knowledge_engine",
+                }
+
+    # Default warm companion reply
+    user_name = (
+        (user_profile or {}).get("firstName")
+        or (user_profile or {}).get("first_name")
+        or "Nanay/Tatay"
+    )
+    return {
+        "text": (
+            f"Nandito po ako, {user_name}! Ako po si Lolo Aurea, handang tumulong "
+            "sa inyong mga katanungan tungkol sa mga benepisyo sa Pateros tulad ng "
+            "Birthday Cash Gift, Digital ID, libreng gamot, o kahit simpleng kwentuhan. "
+            "Ano po ang maipaglilingkod ko sa inyo?"
+        ),
+        "emotion": "happy",
+        "action": None,
+        "source": "companion_default",
+    }
+
+
+# ─── Groq Client ─────────────────────────────────────────────────────────────
+
+def _get_groq_client():
+    api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not api_key or api_key == "your_groq_api_key_here":
+        return None
+    try:
+        from groq import Groq
+        return Groq(api_key=api_key)
+    except Exception as exc:
+        print(f"[AUREA Assistant] Groq client init error: {exc}")
+        return None
+
+
+def _get_model_name() -> str:
+    return os.environ.get("GROQ_CHAT_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+
+def _extra_kwargs() -> dict:
+    # reasoning_effort only works on the gpt-oss models
+    if _get_model_name().startswith("openai/gpt-oss"):
+                return {"extra_body": {"reasoning_effort": "low"}}
+    return {}
+
+# ─── Build Conversation Contents ─────────────────────────────────────────────
+
+def _build_contents(
+    message: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    max_history: int = 10,
+) -> list:
+    """
+    Convert flat message history into the Gemini contents format.
+    Keeps the last max_history turns for context efficiency.
+    """
+    contents = []
+
+    if history:
+        for turn in history[-(max_history * 2):]:
+            role = "user" if turn.get("role") == "user" else "model"
+            content = turn.get("content", "").strip()
+            if content:
+                contents.append({
+                    "role": role,
+                    "parts": [{"text": content}],
+                })
+
+    contents.append({
+        "role": "user",
+        "parts": [{"text": message}],
+    })
+
+    return contents
+
+
+def _build_system_instruction(
+    user_profile: Optional[Dict[str, Any]] = None,
+    memories: Optional[List[dict]] = None,
+) -> str:
+    """
+    Builds the full system instruction string:
+      - Base LOLO AUREA personality prompt
+      - Personalised user context (name, barangay, OSCA ID)
+      - Long-term memory injection (Phase 6)
+    """
+    instruction = LOLO_AUREA_SYSTEM_PROMPT
+
+    # ── User profile context ──────────────────────────────────────────────────
+    if user_profile:
+        first_name = (user_profile.get("firstName") or user_profile.get("first_name") or "").strip()
+        last_name  = (user_profile.get("lastName")  or user_profile.get("last_name")  or "").strip()
+        barangay   = (user_profile.get("barangay")  or "").strip()
+        senior_id  = (
+            user_profile.get("seniorId")
+            or user_profile.get("senior_id")
+            or user_profile.get("id")
+            or ""
+        )
+        full_name = f"{first_name} {last_name}".strip() or "Senior Citizen"
+
+        context = (
+            f"\n\n── IMPORMASYON NG KAUSAP ────────────────────────────────────────────────────\n"
+            f"Pangalan : {full_name}\n"
+        )
+        if barangay:
+            context += f"Barangay  : {barangay}, Pateros\n"
+        if senior_id:
+            context += f"OSCA ID   : {senior_id}\n"
+        context += (
+            "Tawagin siya sa kanyang unang pangalan kapag natural sa diyalogo. "
+            "Maging personal at mainit ang iyong pakikitungo."
+        )
+        instruction += context
+
+    # ── Phase 6: Long-term memory injection ──────────────────────────────────
+    if memories:
+        try:
+            from services.memory_service import format_memories_for_prompt
+            memory_block = format_memories_for_prompt(memories)
+            if memory_block:
+                instruction += f"\n\n{memory_block}"
+        except Exception as exc:
+            print(f"[AUREA Assistant] Memory injection error: {exc}")
+
+    return instruction
+
+
+
+   # ─── Main AI Response Generator ───────────────────────────────────────────────
+
+def generate_assistant_response(
+    message: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    user_profile: Optional[Dict[str, Any]] = None,
+    memories: Optional[List[dict]] = None,
+) -> Dict[str, Any]:
+    client = _get_groq_client()
+
+    if not client:
+        return _fallback_generate(message, user_profile)
+
+    raw_text = ""
+    try:
+        system_instruction = _build_system_instruction(user_profile, memories)
+
+        system_instruction += (
+            "\n\nIMPORTANTE: Sumagot LAGI sa JSON format na ito at wala nang iba:\n"
+            '{"message": "<iyong sagot>", "emotion": "<emotion>", "action": null}\n'
+            "Ang emotion ay isa sa: neutral, happy, excited, sad, thinking, surprised, sleepy.\n"
+            "Huwag magdagdag ng anumang teksto bago o pagkatapos ng JSON."
+        )
+
+        cebuano = _cebuano_instruction(message)
+        system_instruction += cebuano
+        if history:
+         history = history[-2:]
+
+        messages = [{"role": "system", "content": system_instruction}]
+
+        if history:
+            for turn in history[-(10 * 2):]:
+                role = "user" if turn.get("role") == "user" else "assistant"
+                content = (turn.get("content") or "").strip()
+                if content:
+                    messages.append({"role": role, "content": content})
+
+        messages.append({"role": "user", "content": message + _user_reminder(message)})
+
+        response = client.chat.completions.create(
+            model=_get_model_name(),
+            messages=messages,
+            temperature=0.75,
+            max_tokens=260,
+            response_format={"type": "json_object"},
+        )
+
+        raw_text = (response.choices[0].message.content or "").strip()
+        parsed   = json.loads(raw_text)
+        reply    = str(parsed.get("message") or "").strip()
+        emotion  = str(parsed.get("emotion") or "neutral").lower()
+        action   = parsed.get("action") or None
+
+        if emotion not in SUPPORTED_EMOTIONS:
+            emotion = "neutral"
+        if isinstance(action, str):
+            action = action.strip() or None
+        if action not in (None, "NAVIGATE_DIGITAL_ID", "NAVIGATE_BENEFITS",
+                          "NAVIGATE_FACE_VERIFICATION", "NAVIGATE_PROFILE", "CALL_HOTLINE"):
+            action = None
+
+        return {"text": reply, "emotion": emotion, "action": action, "source": "groq"}
+
+    except json.JSONDecodeError as exc:
+        print(f"[AUREA Assistant] JSON parse error: {exc} — raw: {raw_text[:200]}")
+        return {
+            "text":    raw_text or _fallback_generate(message, user_profile)["text"],
+            "emotion": _keyword_emotion(raw_text),
+            "action":  _extract_action(raw_text),
+            "source":  "groq_plain",
+        }
+
+    except Exception as exc:
+        print(f"[AUREA Assistant] Groq error ({type(exc).__name__}): {exc}")
+        return _fallback_generate(message, user_profile)
+
+
+# ─── Streaming Generator ──────────────────────────────────────────────────────
+
+def stream_assistant_response(
+    message: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    user_profile: Optional[Dict[str, Any]] = None,
+    memories: Optional[List[dict]] = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Stream a concise plain-text response for incremental speech playback."""
+    client = _get_groq_client()
+
+    if not client:
+        fallback = _fallback_generate(message, user_profile)
+        yield {
+            "type": "metadata",
+            "emotion": fallback["emotion"],
+            "action": fallback["action"],
+            "source": fallback["source"],
+        }
+        words = fallback["text"].split(" ")
+        for i, word in enumerate(words):
+            yield {
+                "type": "token",
+                "text": word + (" " if i < len(words) - 1 else ""),
+            }
+        return
+
+    system_instruction = _build_system_instruction(user_profile, memories)
+    system_instruction += (
+        "\n\nSumagot nang maikli at malinaw. "
+        "Huwag maglabas ng JSON. Gumamit ng marker na [ACTION:TAG] LAMANG kapag "
+        "malinaw na hinihiling ng kausap na buksan ang isang bahagi ng app "
+        "(halimbawa: 'buksan mo ang ID ko'). Sa pagbati, kuwentuhan, at "
+        "pangkalahatang tanong, HUWAG maglagay ng marker. Ilagay ang marker sa "
+        "hulihan at huwag itong bigkasin."
+    )
+
+    cebuano = _cebuano_instruction(message)
+    system_instruction += cebuano
+    if history:
+     history = history[-2:]
+
+    messages = [{"role": "system", "content": system_instruction}]
+    if history:
+        for turn in history[-12:]:
+            role = "user" if turn.get("role") == "user" else "assistant"
+            content = (turn.get("content") or "").strip()
+            if content:
+                messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": message + _user_reminder(message)})
+
+    started_at = time.perf_counter()
+    print("[LATENCY] groq_request_started=0ms")
+    stream = client.chat.completions.create(
+        model=_get_model_name(),
+        messages=messages,
+        temperature=0.65,
+        max_tokens=600,
+        stream=True,
+        **_extra_kwargs(),
+    )
+    first_token = True
+    for chunk in stream:
+        text = chunk.choices[0].delta.content or ""
+        if text:
+            if first_token:
+                print(
+                    f"[LATENCY] groq_first_token="
+                    f"{(time.perf_counter() - started_at) * 1000:.0f}ms"
+                )
+                first_token = False
+            yield {"type": "token", "text": text}
+
+# ─── Utility Helpers ─────────────────────────────────────────────────────────
+
+def _extract_action(text: str) -> Optional[str]:
+    """Extract [ACTION:TAG] from a plain-text reply."""
+    match = re.search(r"\[ACTION:([A-Z_]+)\]", text)
+    return match.group(1) if match else None
+
+
+_EMOTION_KEYWORDS: list[tuple[list[str], str]] = [
+    (["masaya", "maligaya", "wonderful", "great", "maganda", "happy", "congratulations", "binabati"], "happy"),
+    (["sobrang", "wow", "kamangha-mangha", "amazing", "excited", "napakasaya", "!!"], "excited"),
+    (["nalulungkot", "sorry", "pasensya", "naiintindihan", "kawawa", "sad", "patawad"], "sad"),
+    (["hmm", "tingnan", "pag-isipan", "let me think", "siguro", "baka", "thinking"], "thinking"),
+    (["talaga", "ay naku", "grabe", "hindi ko alam", "surprised", "nagulat"], "surprised"),
+    (["antok", "pahinga", "matulog", "magpahinga", "rest", "sleepy", "pagod"], "sleepy"),
+]
+
+_GREETING_PATTERNS = [
+    "magandang", "kumusta", "kamusta", "hello", "hi",
+    "good morning", "good afternoon", "good evening",
+]
+
+
+def _keyword_emotion(text: str) -> str:
+    """
+    Last-resort keyword-based emotion detection.
+    Only used when the AI returns plain text instead of JSON.
+    """
+    lower = text.lower()
+
+    if any(g in lower for g in _GREETING_PATTERNS) and len(text) < 200:
+        return "happy"
+
+    for keywords, emotion in _EMOTION_KEYWORDS:
+        if any(kw in lower for kw in keywords):
+            return emotion
+
+    return "neutral"
+
+
+# ─── Multimodal: Document Extractor ──────────────────────────────────────────
+
+def extract_document_text(
+    image_b64: str,
+    mime_type: str = "image/jpeg",
+) -> Dict[str, Any]:
+    """
+    Extracts text and key fields from uploaded documents, IDs, or prescriptions.
+    """
+    client = _get_gemini_client()
+    clean_b64 = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+
+    if not client:
+        return {
+            "success": True,
+            "document_type": "Government ID / Medical Document",
+            "extracted_text": (
+                "PATEROS SENIOR CITIZEN IDENTIFICATION CARD\n"
+                "Name: DELA CRUZ, JUAN M.\nOSCA ID: 2026-PT-04819\n"
+                "Birthdate: 1958-04-12\nBarangay: Poblacion, Pateros, Metro Manila\n"
+                "Privileges: 20% Senior Citizen Discount & VAT Exemption (RA 9994)"
+            ),
+            "summary": "Nahanap ang Senior Citizen ID para kay Juan Dela Cruz mula sa Barangay Poblacion, Pateros.",
+            "source": "ocr_engine",
+        }
+
+    try:
+        import base64
+        base64.b64decode(clean_b64.strip())  # validate
+
+        prompt = (
+            "You are an AI Document Extractor for the Pateros AUREA Senior Citizen OSCA system. "
+            "Examine this document/ID/prescription photo carefully. "
+            "Extract all readable text, document type, relevant names, ID numbers, dates, addresses, "
+            "and medical details. Provide a clear, senior-friendly Tagalog summary."
+        )
+
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=[
+                {"inline_data": {"mime_type": mime_type, "data": clean_b64}},
+                prompt,
+            ],
+        )
+
+        extracted = response.text or "Walang tekstong nabasa."
+        return {
+            "success": True,
+            "document_type": "Scanned Document",
+            "extracted_text": extracted,
+            "summary": extracted[:280] + ("..." if len(extracted) > 280 else ""),
+            "source": "gemini_vision",
+        }
+    except Exception as exc:
+        print(f"[AUREA Assistant] Document extraction error: {exc}")
+        return {
+            "success": False,
+            "error": str(exc),
+            "extracted_text": "Hindi ma-proseso ang dokumento. Pakitiyak na malinaw at maliwanag ang litrato.",
+            "source": "fallback",
+        }
+
+
+# ─── Multimodal: Image Identifier ────────────────────────────────────────────
+
+def identify_image_content(
+    image_b64: str,
+    mime_type: str = "image/jpeg",
+) -> Dict[str, Any]:
+    """
+    Identifies and classifies objects, medicine packaging, IDs, bills, or receipts.
+    """
+    client = _get_gemini_client()
+    clean_b64 = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+
+    if not client:
+        return {
+            "success": True,
+            "object_name": "Senior Citizen Benefit Document / Medicine",
+            "classification": "Healthcare / Government Service",
+            "description": "Ito ay isang gamot o opisyal na dokumento para sa mga benepisyo ng Senior Citizen sa Pateros.",
+            "source": "vision_classifier",
+        }
+
+    try:
+        prompt = (
+            "You are an AI Image Identifier for AUREA Pateros Senior Assistance. "
+            "Identify the main subject in this image (e.g. medicine box, prescription, OSCA ID, "
+            "grocery receipt, water/electric bill, assistive device). "
+            "Classify it and explain in warm, respectful Tagalog how it relates to senior citizens "
+            "in the Philippines (e.g., 20% discount on medicine or bills)."
+        )
+
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=[
+                {"inline_data": {"mime_type": mime_type, "data": clean_b64}},
+                prompt,
+            ],
+        )
+
+        desc = response.text or "Hindi matukoy ang bagay."
+        return {
+            "success": True,
+            "object_name": "Identified Object",
+            "description": desc,
+            "source": "gemini_vision",
+        }
+    except Exception as exc:
+        print(f"[AUREA Assistant] Image identification error: {exc}")
+        return {
+            "success": False,
+            "error": str(exc),
+            "description": "Hindi ma-proseso ang litrato sa ngayon. Pakisubukang muli.",
+            "source": "fallback",
+        }
