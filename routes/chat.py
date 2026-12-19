@@ -1,7 +1,7 @@
 """
 backend/routes/chat.py
 ─────────────────────────────────────────────────────────────────────────────
-LOLO AUREA Chat Blueprint
+LOLO PAT Chat Blueprint
 
 Phase 6 Upgrades:
   - Fetches relevant memories before generating AI response
@@ -75,7 +75,7 @@ def _extract_action(text: str):
 @lolo_chat_bp.route("/chat", methods=["POST", "OPTIONS"])
 def lolo_chat():
     """
-    Main LOLO AUREA chat endpoint.
+    Main LOLO PAT chat endpoint.
 
     Phase 6 flow:
       1. Validate request
@@ -125,7 +125,7 @@ def lolo_chat():
         return jsonify({
             "success": True,
             "message": (
-                "Kumusta po kayo! Ako po si Lolo Aurea. "
+                "Kumusta po kayo! Ako po si Lolo Pat. "
                 "Ano po ang maipaglilingkod ko sa inyo ngayon?"
             ),
             "emotion":        "happy",
@@ -147,7 +147,7 @@ def lolo_chat():
     user_profile: dict = data.get("userProfile") or data.get("user_profile") or {}
 
     print(
-        f"[LOLO AUREA] Chat | user={user_id} | conv={conversation_id[:8]}… "
+        f"[LOLO PAT] Chat | user={user_id} | conv={conversation_id[:8]}… "
         f"| lang={language} | msg_len={len(message)}"
     )
 
@@ -181,6 +181,7 @@ def lolo_chat():
             history=history,
             user_profile=user_profile,
             memories=memories,          # Phase 6: pass memories to AI
+            language=language,
         )
 
         reply_text: str = result.get("text") or result.get("message") or ""
@@ -201,7 +202,7 @@ def lolo_chat():
         action: str | None = result.get("action") or _extract_action(reply_text)
 
         print(
-            f"[LOLO AUREA] Reply | source={source} | emotion={emotion} "
+            f"[LOLO PAT] Reply | source={source} | emotion={emotion} "
             f"| action={action} | chars={len(reply_text)} | memories_used={len(memories)}"
         )
 
@@ -247,7 +248,7 @@ def lolo_chat():
         }), 200
 
     except Exception as exc:
-        print(f"[LOLO AUREA] Chat error: {exc}")
+        print(f"[LOLO PAT] Chat error: {exc}")
         print(
             f"[LATENCY] flask_total="
             f"{(time.perf_counter() - request_started_at) * 1000:.0f}ms"
@@ -288,6 +289,7 @@ def lolo_chat_stream():
     conversation_id = data.get("conversationId") or str(uuid.uuid4())
     history = data.get("history") or []
     user_profile = data.get("userProfile") or data.get("user_profile") or {}
+    language = data.get("language") or "fil"
     print("[LATENCY] flask_stream_request_received=0ms")
 
     def emit(event: dict) -> str:
@@ -297,6 +299,7 @@ def lolo_chat_stream():
     def generate():
         reply_parts: list[str] = []
         stream_metadata: dict = {}
+        first_text_chunk = True
         yield emit({"type": "started", "conversationId": conversation_id})
         memory_started_at = time.perf_counter()
         try:
@@ -304,8 +307,12 @@ def lolo_chat_stream():
             memories = get_relevant_memories(
                 user_id,
                 message,
-                limit=Config.LOLO_MAX_MEMORY_INJECT,
-                timeout=(1, 2),
+                # Keep the synchronous context lookup small so a cold memory
+                # cache does not hold up the first streamed model token.
+                limit=min(Config.LOLO_MAX_MEMORY_INJECT, 3),
+                # Memory is best-effort context; cap a cold lookup so it cannot
+                # consume the first-audio latency budget.
+                timeout=(0.12, 0.2),
                 max_attempts=1,
             )
         except Exception as mem_exc:
@@ -323,6 +330,7 @@ def lolo_chat_stream():
                 history=history,
                 user_profile=user_profile,
                 memories=memories,
+                language=language,
             ):
                 if chunk.get("type") == "metadata":
                     stream_metadata = chunk
@@ -330,6 +338,12 @@ def lolo_chat_stream():
                 text = chunk.get("text") or ""
                 if not text:
                     continue
+                if first_text_chunk:
+                    first_text_chunk = False
+                    print(
+                        f"[LATENCY] flask_first_text_ms="
+                        f"{(time.perf_counter() - request_started_at) * 1000:.0f}"
+                    )
                 reply_parts.append(text)
                 yield emit({"type": "token", "text": text})
 
@@ -344,7 +358,7 @@ def lolo_chat_stream():
                 f"{(time.perf_counter() - groq_started_at) * 1000:.0f}ms"
             )
             print(
-                f"[LOLO AUREA] Stream reply | emotion={emotion} | "
+                f"[LOLO PAT] Stream reply | emotion={emotion} | "
                 f"action={action} | chars={len(reply_text)}"
             )
             try:
@@ -363,7 +377,7 @@ def lolo_chat_stream():
                 "source": stream_metadata.get("source", "groq_stream"),
             })
         except Exception as exc:
-            print(f"[LOLO AUREA] Stream error ({type(exc).__name__}): {exc}")
+            print(f"[LOLO PAT] Stream error ({type(exc).__name__}): {exc}")
             yield emit({"type": "error", "error": "The response stream failed."})
         finally:
             print(
@@ -386,7 +400,7 @@ def lolo_chat_stream():
 
 @lolo_chat_bp.route("/health", methods=["GET"])
 def lolo_health():
-    """LOLO AUREA health check — returns AI readiness, features, and timestamp."""
+    """LOLO PAT health check — returns AI readiness, features, and timestamp."""
     gemini_key        = Config.GEMINI_API_KEY
     gemini_configured = bool(
         gemini_key
@@ -405,7 +419,7 @@ def lolo_health():
 
     return jsonify({
         "status":  "ok",
-        "service": "LOLO AUREA AI Companion",
+        "service": "LOLO PAT AI Companion",
         "version": "0.6.0",  # Phase 6
         "ai": {
             "geminiConfigured": gemini_configured,

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import json
 import secrets
 import ipaddress
@@ -9,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 import mimetypes
 import os
 import time
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,10 +18,11 @@ import re
 import requests
 from dotenv import load_dotenv
 from services.birthday_benefit_table import renamed_birthday_benefit_path
-from services.email_notifications import ACTIVITY_LABELS, PROFILE_CHECKLIST, is_expo_push_token, notify_activity, notify_announcement_push, notify_emergency_push, notify_profile, notify_user
+from services.email_notifications import ACTIVITY_LABELS, PROFILE_CHECKLIST, is_expo_push_token, notify_activity, notify_announcement_push, notify_emergency_push, notify_profile, notify_user, send_sms_to_phone, _normalize_ph_phone
 from flask import Flask, jsonify, request, send_file
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 from services.registration_id import scan_registration_id
+from services.text_moderation import mask_bad_words
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import face_verifier
@@ -31,6 +34,7 @@ from services import checkup_appointments, emergency_reports, financial_assistan
 from services.senior_eligibility import senior_service_eligibility_message
 from services.service_records import fetch_all as fetch_service_rows, service_records
 from services.psa_population import get_population
+from uuid import UUID
 
 
 _BLOCKCHAIN_PRIVATE_FIELD_PARTS = ("attachment", "signature", "thumbmark", "uploaded_file", "document_url")
@@ -695,6 +699,110 @@ def logout_session():
 # Login
 # ---------------------------------------------------------------------------
 
+def _account_setup_code_hash(user_id, code):
+    secret = (os.environ.get("SECRET_KEY") or SUPABASE_SERVICE_ROLE_KEY).encode("utf-8")
+    value = f"{user_id}:{code}".encode("utf-8")
+    return hmac.new(secret, value, hashlib.sha256).hexdigest()
+
+
+def _account_setup_token_hash(token):
+    secret = (os.environ.get("SECRET_KEY") or SUPABASE_SERVICE_ROLE_KEY).encode("utf-8")
+    return hmac.new(secret, token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def request_account_setup_link(user):
+    user_id = user.get("id")
+
+    current = supabase_rest("GET", "account_setup_otps", params={
+        "select": "created_at", "user_id": f"eq.{user_id}", "limit": "1",
+    })
+    if current:
+        try:
+            created_at = datetime.fromisoformat(str(current[0].get("created_at") or "").replace("Z", "+00:00"))
+            if datetime.now(timezone.utc) - created_at < timedelta(seconds=60):
+                raise ValueError("Please wait a minute before requesting another verification link.")
+        except ValueError as exc:
+            if "wait a minute" in str(exc):
+                raise
+
+    token = secrets.token_urlsafe(32)
+    supabase_rest("DELETE", "account_setup_otps", params={"user_id": f"eq.{user_id}"})
+    supabase_rest("POST", "account_setup_otps", payload={
+        "user_id": user_id,
+        "code_hash": _account_setup_token_hash(token),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+        "attempts": 0,
+    })
+
+    setup_url = (os.environ.get("ACCOUNT_SETUP_URL") or "").strip()
+    if not setup_url:
+        frontend_base = (os.environ.get("FRONTEND_URL") or request.headers.get("Origin") or "").rstrip("/")
+        setup_url = f"{frontend_base}/account-setup" if frontend_base else "frontend://account-setup"
+    separator = "&" if "?" in setup_url else "?"
+    action_url = f"{setup_url}{separator}{urlencode({'token': token})}"
+    email_sent = notify_user(
+        user_id,
+        "Verify your AUREA account",
+        "Use the button below to verify your account and create your password. This link expires in 10 minutes. If you did not request this, contact the Municipality of Pateros.",
+        email=user.get("email"),
+        action_url=action_url,
+        action_label="Verify account",
+    )
+    if not email_sent:
+        supabase_rest("DELETE", "account_setup_otps", params={"user_id": f"eq.{user_id}"})
+        raise RuntimeError("Account verification email could not be sent.")
+
+
+@app.route("/api/auth/account-setup/complete", methods=["POST", "OPTIONS"])
+def complete_admin_created_account_setup():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    data = request.get_json(silent=True) or {}
+    token = str(data.get("token") or "").strip()
+    password = str(data.get("password") or "")
+    if len(token) < 32:
+        return jsonify({"message": "Open the verification link from your email."}), 400
+    if len(password) < 8:
+        return jsonify({"message": "Password must be at least 8 characters."}), 400
+
+    try:
+        otp_rows = supabase_rest("GET", "account_setup_otps", params={
+            "select": "user_id,code_hash,expires_at",
+            "code_hash": f"eq.{_account_setup_token_hash(token)}",
+            "limit": "1",
+        })
+        matching_otp = otp_rows[0] if otp_rows else None
+        if not matching_otp:
+            return jsonify({"message": "This verification link is invalid. Request a new one."}), 400
+        users = supabase_rest("GET", SUPABASE_USERS_TABLE, params={
+            "select": "id,password_setup_required,status",
+            "id": f"eq.{matching_otp['user_id']}", "limit": "1",
+        })
+        account = users[0] if users else None
+        if not account or not account.get("password_setup_required"):
+            return jsonify({"message": "This account does not need password setup."}), 400
+        if str(account.get("status") or "Active").strip().lower() != "active":
+            return jsonify({"message": "This account is not active."}), 403
+
+        otp = matching_otp
+        if not otp:
+            return jsonify({"message": "The verification link expired. Sign in again to request a new one."}), 400
+        expires_at = datetime.fromisoformat(str(otp.get("expires_at") or "").replace("Z", "+00:00"))
+        if datetime.now(timezone.utc) >= expires_at:
+            supabase_rest("DELETE", "account_setup_otps", params={"user_id": f"eq.{account['id']}"})
+            return jsonify({"message": "The verification link expired. Sign in again to request a new one."}), 400
+        supabase_rest("PATCH", SUPABASE_USERS_TABLE, params={"id": f"eq.{account['id']}"}, payload={
+            "password_hash": generate_password_hash(password),
+            "password_setup_required": False,
+        })
+        supabase_rest("DELETE", "account_setup_otps", params={"user_id": f"eq.{account['id']}"})
+        return jsonify({"message": "Password created. You can now sign in."}), 200
+    except RuntimeError:
+        app.logger.exception("Could not complete admin-created account setup")
+        return jsonify({"message": "Could not finish account setup. Please try again."}), 503
+    except (TypeError, ValueError):
+        return jsonify({"message": "The verification link is invalid or expired. Request a new one."}), 400
+
 @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
 def login():
 
@@ -713,9 +821,9 @@ def login():
         data.get("password", "")
     )
 
-    if not email or not password:
+    if not email:
         return jsonify({
-            "message": "Email and password are required."
+            "message": "Email is required."
         }), 400
 
     try:
@@ -742,6 +850,10 @@ def login():
                     "civil_status,"
                     "role,"
                     "status,"
+                    "medical_designation,"
+                    "health_center,"
+                    "health_center_id,"
+                    "password_setup_required,"
                     "password_hash"
                 ),
 
@@ -759,10 +871,34 @@ def login():
 
     user = result[0] if result else None
 
+    if not user:
+        return jsonify({"message": "Invalid email or password."}), 401
+
+    account_status = str(user.get("status") or "Active").strip().lower()
+    if account_status != "active":
+        message = "Your account is inactive. Please contact an administrator to reactivate it."
+        if account_status == "suspended":
+            message = "Your account is suspended. Please contact an administrator."
+        return jsonify({"message": message}), 403
+
+    if user.get("password_setup_required"):
+        try:
+            request_account_setup_link(user)
+        except ValueError as exc:
+            return jsonify({"message": str(exc)}), 429
+        except RuntimeError:
+            return jsonify({"message": "Could not send the account verification email. Please contact your administrator."}), 503
+        return jsonify({
+            "message": "A verification link was sent to your email.",
+            "requiresAccountSetup": True,
+        }), 200
+
+    if not password:
+        return jsonify({"message": "Email and password are required."}), 400
+
     # Validate login
     if (
-        not user
-        or not check_password_hash(
+        not check_password_hash(
             user["password_hash"],
             password
         )
@@ -771,13 +907,6 @@ def login():
         return jsonify({
             "message": "Invalid email or password."
         }), 401
-
-    account_status = str(user.get("status") or "Active").strip().lower()
-    if account_status != "active":
-        message = "Your account is inactive. Please contact an administrator to reactivate it."
-        if account_status == "suspended":
-            message = "Your account is suspended. Please contact an administrator."
-        return jsonify({"message": message}), 403
 
     try:
         face_verification_required = requires_face_verification(user.get("role"))
@@ -1082,7 +1211,7 @@ def enroll_face():
 # Get / Update User
 # ---------------------------------------------------------------------------
 
-SELECT_FIELDS = "id,first_name,middle_name,last_name,dob,place_of_birth,gender,civil_status,contact,address,address_specification,email,avatar_url,birth_certificate,children,role,created_at"
+SELECT_FIELDS = "id,first_name,middle_name,last_name,dob,place_of_birth,gender,civil_status,contact,address,address_specification,email,avatar_url,birth_certificate,children,role,medical_designation,health_center,health_center_id,created_at"
 
 
 def _serialize_user(u: dict) -> dict:
@@ -1116,6 +1245,9 @@ def _serialize_user(u: dict) -> dict:
         "signature": sig,
         "digitalSignature": sig,
         "role": u.get("role") or "user",
+        "medicalDesignation": u.get("medical_designation") or None,
+        "healthCenter": u.get("health_center") or None,
+        "healthCenterId": u.get("health_center_id") or None,
         "status": u.get("status") or "Active",
         "accountStatus": u.get("status") or "Active",
         "createdAt": u.get("created_at") or "",
@@ -1449,7 +1581,7 @@ def _birth_certificate_signed_url(storage_path):
         timeout=15,
     )
     if not response.ok:
-        raise RuntimeError("Could not create a private birth certificate link.")
+        raise RuntimeError("Could not create a private document link.")
     payload = response.json()
     signed_path = payload.get("signedURL") or payload.get("signedUrl")
     if not signed_path:
@@ -1648,6 +1780,131 @@ def upload_birth_certificate(user_id):
         return jsonify({"message": str(exc)}), 500
 
 
+SUPPORTING_DOCUMENT_TYPES = {
+    "Other Valid IDs",
+    "Marriage Certificate",
+    "CENOMAR",
+    "Barangay Certificate / Residency",
+    "Medical Record",
+}
+
+
+@app.route("/api/user/<int:user_id>/supporting-documents", methods=["GET", "POST", "OPTIONS"])
+def user_supporting_documents(user_id):
+    if request.method == "OPTIONS":
+        return ("", 204)
+    _, auth_error = require_own_user_session(user_id)
+    if auth_error:
+        return auth_error
+
+    if request.method == "GET":
+        try:
+            rows = supabase_rest("GET", "profile_supporting_documents", params={
+                "user_id": f"eq.{user_id}",
+                "select": "id,document_type,storage_path,created_at",
+                "order": "created_at.desc",
+            }) or []
+            if isinstance(rows, dict):
+                rows = [rows]
+            documents = [{
+                "id": row["id"],
+                "documentType": row["document_type"],
+                "imageUrl": _birth_certificate_signed_url(row["storage_path"]),
+                "createdAt": row.get("created_at"),
+            } for row in rows if isinstance(row, dict)]
+            response = jsonify({"documents": documents})
+            response.headers["Cache-Control"] = "no-store"
+            return response, 200
+        except Exception as exc:
+            app.logger.exception("Could not load profile supporting documents")
+            return jsonify({"message": str(exc) or "Could not load supporting documents."}), 500
+
+    data = request.get_json(silent=True) or {}
+    document_type = str(data.get("documentType") or "").strip()
+    mime_type = str(data.get("mimeType") or "").lower()
+    image_b64 = data.get("image") or ""
+    if document_type not in SUPPORTING_DOCUMENT_TYPES:
+        return jsonify({"message": "Choose a valid supporting document type."}), 400
+    if mime_type not in {"image/jpeg", "image/jpg", "image/png"}:
+        return jsonify({"message": "Supporting documents must be JPG or PNG images."}), 400
+    if not isinstance(image_b64, str) or not image_b64.strip():
+        return jsonify({"message": "Choose or take a document photo first."}), 400
+
+    try:
+        clean_b64 = image_b64.split(",", 1)[1] if image_b64.startswith("data:") and "," in image_b64 else image_b64
+        file_bytes = base64.b64decode(clean_b64.strip(), validate=True)
+        if not file_bytes or len(file_bytes) > 10 * 1024 * 1024:
+            return jsonify({"message": "The image must be smaller than 10 MB."}), 400
+        extension = ".png" if mime_type == "image/png" else ".jpg"
+        file_path = f"user_{user_id}/supporting_documents/{secrets.token_hex(12)}{extension}"
+        storage_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_DOCUMENTS_BUCKET}/{file_path}"
+        upload = requests.put(storage_url, headers={
+            **_storage_headers(mime_type), "x-upsert": "false",
+        }, data=file_bytes, timeout=30)
+        if not upload.ok:
+            return jsonify({"message": f"Supporting document upload failed: {upload.text or upload.reason}"}), 500
+
+        try:
+            signed_url = _birth_certificate_signed_url(file_path)
+            rows = supabase_rest("POST", "profile_supporting_documents", payload={
+                "user_id": user_id,
+                "document_type": document_type,
+                "storage_path": file_path,
+            })
+            row = rows[0] if isinstance(rows, list) and rows else rows
+            if not isinstance(row, dict) or not row.get("id"):
+                raise RuntimeError("Supporting document record could not be saved.")
+        except Exception:
+            requests.delete(
+                f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_DOCUMENTS_BUCKET}/{file_path}",
+                headers=_storage_headers(), timeout=10,
+            )
+            raise
+
+        response = jsonify({"document": {
+            "id": row.get("id"),
+            "documentType": row.get("document_type", document_type),
+            "imageUrl": signed_url,
+            "createdAt": row.get("created_at"),
+        }})
+        response.headers["Cache-Control"] = "no-store"
+        return response, 201
+    except (ValueError, base64.binascii.Error):
+        return jsonify({"message": "Invalid image data. Please choose the photo again."}), 400
+    except Exception as exc:
+        app.logger.exception("Could not save profile supporting document")
+        return jsonify({"message": str(exc) or "Could not save supporting document."}), 500
+
+
+@app.route("/api/user/<int:user_id>/supporting-documents/<document_id>", methods=["DELETE", "OPTIONS"])
+def delete_user_supporting_document(user_id, document_id):
+    if request.method == "OPTIONS":
+        return ("", 204)
+    _, auth_error = require_own_user_session(user_id)
+    if auth_error:
+        return auth_error
+    try:
+        rows = supabase_rest("GET", "profile_supporting_documents", params={
+            "id": f"eq.{document_id}", "user_id": f"eq.{user_id}",
+            "select": "id,storage_path", "limit": "1",
+        }) or []
+        if not rows:
+            return jsonify({"message": "Supporting document not found."}), 404
+        row = rows[0]
+        supabase_rest("DELETE", "profile_supporting_documents", params={
+            "id": f"eq.{document_id}", "user_id": f"eq.{user_id}",
+        })
+        if row.get("storage_path"):
+            requests.delete(
+                f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_DOCUMENTS_BUCKET}/{row['storage_path'].lstrip('/')}",
+                headers=_storage_headers(), timeout=10,
+            )
+        return jsonify({"message": "Supporting document removed."}), 200
+    except Exception as exc:
+        app.logger.exception("Could not delete profile supporting document")
+        return jsonify({"message": str(exc) or "Could not delete supporting document."}), 500
+
+
 # ---------------------------------------------------------------------------
 # Digital Signature Upload / Save
 # ---------------------------------------------------------------------------
@@ -1693,6 +1950,128 @@ def save_digital_signature(user_id):
 
 ADMIN_ROLES = {"osca admin", "med admin", "super admin"}
 MANAGED_ROLES = {"user", "senior", "senior citizen", "osca admin", "med admin", "health center", "super admin"}
+ADMIN_ROLE_ALIASES = {"admin": "osca admin"}
+MEDICAL_DESIGNATIONS = {"Doctor", "Nurse", "Encoder"}
+HEALTH_CENTER_STAFF_ROLES = {"med admin", "health center"}
+_ADMIN_EMAIL_RE = re.compile(r"^[^\s@,;()]+@[^\s@,;()]+\.[^\s@,;()]+$")
+
+
+def _normalize_managed_role(raw_role):
+    role = str(raw_role or "").strip().lower()
+    return ADMIN_ROLE_ALIASES.get(role, role)
+
+
+def _split_full_name(full_name: str) -> tuple[str, str]:
+    parts = [part for part in str(full_name or "").strip().split() if part]
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return " ".join(parts[:-1]), parts[-1]
+
+
+def _health_center_records(*, active_only):
+    params = {
+        "select": "id,name,address,is_active",
+        "order": "name.asc",
+    }
+    if active_only:
+        params["is_active"] = "eq.true"
+    rows = supabase_rest("GET", "health_centers", params=params)
+    return [row for row in (rows or []) if isinstance(row, dict)]
+
+
+def _active_health_centers():
+    return _health_center_records(active_only=True)
+
+
+def _active_health_center_by_id(identifier):
+    try:
+        normalized_id = str(UUID(str(identifier)))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return next(
+        (center for center in _active_health_centers() if center.get("id") == normalized_id),
+        None,
+    )
+
+
+@app.route("/api/health-centers", methods=["GET", "OPTIONS"])
+def list_health_centers():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    session_response, status = current_session()
+    if status != 200:
+        return session_response, status
+    try:
+        centers = _active_health_centers()
+        return jsonify({"healthCenters": [
+            {"id": center["id"], "name": center["name"], "address": center.get("address") or ""}
+            for center in centers
+            if center.get("id") and center.get("name")
+        ]}), 200
+    except RuntimeError:
+        app.logger.exception("Could not load active health centers")
+        return jsonify({"message": "Could not load health centers. Please try again."}), 503
+
+
+def _validate_medical_fields(
+    role: str,
+    designation_raw,
+    health_center_id_raw,
+    *,
+    health_center_name_raw=None,
+    existing=None,
+    require_complete=False,
+):
+    designation = str(designation_raw).strip() if designation_raw is not None else None
+    health_center_id = str(health_center_id_raw).strip() if health_center_id_raw is not None else None
+    health_center_name = str(health_center_name_raw).strip() if health_center_name_raw is not None else None
+    if designation == "":
+        designation = None
+    if health_center_id == "":
+        health_center_id = None
+    if health_center_name == "":
+        health_center_name = None
+
+    is_health_center_staff = role in HEALTH_CENTER_STAFF_ROLES
+    if role != "med admin" and designation is not None:
+        return None, None, None, "Medical designation can only be assigned to Med Admin accounts."
+    if not is_health_center_staff:
+        if health_center_id is not None or health_center_name is not None:
+            return None, None, None, "A health center can only be assigned to health-center staff."
+        return None, None, None, None
+
+    effective_designation = designation if designation_raw is not None else (existing.get("medical_designation") if existing else None)
+    if role == "med admin" and effective_designation is not None and effective_designation not in MEDICAL_DESIGNATIONS:
+        return None, None, None, "Select a valid medical designation (Doctor, Nurse, or Encoder)."
+    center_id = health_center_id if health_center_id_raw is not None else (
+        existing.get("health_center_id") if existing else None
+    )
+    center_name = None
+    if center_id:
+        center = _active_health_center_by_id(center_id)
+    else:
+        legacy_name = health_center_name if health_center_name_raw is not None else (
+            existing.get("health_center") if existing else None
+        )
+        normalized_name = str(legacy_name or "").strip().casefold()
+        matching_centers = [
+            item for item in _active_health_centers()
+            if str(item.get("name") or "").strip().casefold() == normalized_name
+        ] if normalized_name else []
+        center = matching_centers[0] if len(matching_centers) == 1 else None
+    if center_id and not center:
+        return None, None, None, "Select an active health center."
+    if center:
+        center_id = str(center["id"])
+        center_name = str(center["name"])
+
+    if require_complete:
+        if not center_id:
+            return None, None, None, "Please select an assigned health center."
+
+    return effective_designation if role == "med admin" else None, center_id, center_name, None
 
 
 def write_audit_log(actor, action, entity_type, entity_id=None, details=None):
@@ -1725,6 +2104,87 @@ def require_admin_session(allowed_roles=ADMIN_ROLES):
     return user, None
 
 
+def require_assigned_health_center_staff(*, allow_super_admin=False):
+    allowed_roles = HEALTH_CENTER_STAFF_ROLES | ({"super admin"} if allow_super_admin else set())
+    admin, error = require_admin_session(allowed_roles)
+    if error:
+        return None, None, error
+    if str(admin.get("role") or "").strip().lower() == "super admin":
+        return admin, None, None
+    try:
+        center_id = str(UUID(str(admin.get("healthCenterId") or "")))
+    except (TypeError, ValueError):
+        center_id = ""
+
+    if not center_id:
+        legacy_name = str(admin.get("healthCenter") or "").strip().casefold()
+        legacy_aliases = {
+            "aguho health center": "quintin de borja health center",
+            "san pedro health center": "mayor moises r. flores health center",
+            "santa ana health center": "mayor juan r. sanchez health center",
+        }
+        normalized_name = legacy_aliases.get(legacy_name, legacy_name)
+        if normalized_name:
+            try:
+                matches = [
+                    center for center in _health_center_records(active_only=False)
+                    if str(center.get("name") or "").strip().casefold() == normalized_name
+                    and center.get("id")
+                ]
+            except RuntimeError:
+                app.logger.exception("Could not resolve legacy health-center assignment for account %s", admin.get("id"))
+                return None, None, (jsonify({"message": "Could not verify this account's assigned health center."}), 503)
+            if len(matches) == 1:
+                try:
+                    center_id = str(UUID(str(matches[0]["id"])))
+                except (TypeError, ValueError):
+                    center_id = ""
+                if center_id:
+                    try:
+                        supabase_rest("PATCH", SUPABASE_USERS_TABLE, params={"id": f"eq.{admin.get('id')}"}, payload={
+                            "health_center_id": center_id,
+                            "health_center": matches[0]["name"],
+                        })
+                    except RuntimeError:
+                        app.logger.warning("Could not persist the resolved health-center assignment for account %s", admin.get("id"))
+                    admin["healthCenterId"] = center_id
+                    admin["healthCenter"] = matches[0]["name"]
+
+    if not center_id:
+        return None, None, (
+            jsonify({"message": "This account is missing a valid health-center assignment. Ask a Super Admin to reassign the account."}),
+            403,
+        )
+    return admin, center_id, None
+
+
+def _checkup_center_scope(center_id, assigned_name=None):
+    """Include legacy check-up center keys for records belonging to this center."""
+    if not center_id:
+        return None
+    scoped_ids = [str(center_id)]
+    center_name = str(assigned_name or "").strip().casefold()
+    try:
+        centers = _health_center_records(active_only=False)
+    except RuntimeError:
+        centers = []
+    for center in centers:
+        if str(center.get("id") or "") == str(center_id):
+            center_name = str(center.get("name") or assigned_name or "").strip().casefold()
+            break
+    legacy_aliases = {
+        "aguho health center": "quintin de borja health center",
+        "san pedro health center": "mayor moises r. flores health center",
+        "santa ana health center": "mayor juan r. sanchez health center",
+    }
+    center_name = legacy_aliases.get(center_name, center_name)
+    scoped_ids.extend(
+        legacy_id for legacy_id, (legacy_name, _) in checkup_appointments.LEGACY_CENTERS.items()
+        if legacy_name.strip().casefold() == center_name
+    )
+    return list(dict.fromkeys(scoped_ids))
+
+
 @app.route("/api/emergency-reports", methods=["GET", "POST", "OPTIONS"])
 def resident_emergency_reports():
     if request.method == "OPTIONS":
@@ -1744,15 +2204,30 @@ def resident_emergency_reports():
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,80}", key):
             raise ValueError("I-refresh ang Emergency screen at subukan ulit.")
         details = reports.report_details(data)
-        attachments = reports.upload_attachments(profile["id"], key, data.get("attachments", []))
-        details["attachments"] = attachments
+        health_center_id = None
         details["reporter"] = " ".join(filter(None, (profile.get("firstName"), profile.get("lastName"))))
         details["registered_contact"] = str(profile.get("contact") or "")[:60]
-        details["registered_address"] = str(profile.get("address") or "")[:400]
+        details["registered_address"] = " ".join(filter(None, (
+            str(profile.get("address") or "").strip(),
+            str(profile.get("addressSpecification") or "").strip(),
+        )))[:400]
         details["contact"] = details["contact"] or details["registered_contact"]
+        if reports.is_medical_report(details):
+            center = reports.nearest_health_center(
+                details["registered_address"], _active_health_centers(),
+            )
+            if not center:
+                raise ValueError("Hindi matukoy ang pinakamalapit na health center mula sa address ng account. I-update muna ang address sa profile.")
+            health_center_id = str(center["id"])
+            details["healthCenterId"] = health_center_id
+            details["healthCenterName"] = str(center.get("name") or "")
+        attachments = reports.upload_attachments(profile["id"], key, data.get("attachments", []))
+        details["attachments"] = attachments
         try:
             rows = supabase_rest("POST", reports.TABLE, params={"select": reports.SUMMARY}, payload={
-                "user_id": profile["id"], "request_key": key, "details": details,
+                "user_id": profile["id"],
+                "request_key": key,
+                "details": details,
             })
         except RuntimeError:
             existing = supabase_rest("GET", reports.TABLE, params={**params, "request_key": f"eq.{key}"})
@@ -1762,9 +2237,15 @@ def resident_emergency_reports():
             raise
         try:
             staff = supabase_rest("GET", SUPABASE_USERS_TABLE, params={
-                "select": "id,role",
+                "select": "id,role,health_center_id,health_center",
                 "role": "in.(osca admin,med admin,health center)",
             }) or []
+            if health_center_id:
+                staff = [
+                    member for member in staff
+                    if str(member.get("role") or "").strip().lower() in HEALTH_CENTER_STAFF_ROLES
+                    and str(member.get("health_center_id") or "") == health_center_id
+                ]
             notify_emergency_push(
                 [member.get("id") for member in staff],
                 "🚨 BAGONG EMERGENCY ALERT",
@@ -1792,32 +2273,93 @@ def resident_emergency_reports():
 def staff_emergency_reports(report_id):
     if request.method == "OPTIONS":
         return "", 204
-    admin, error = require_admin_session({"osca admin", "med admin"})
+    admin, error = require_admin_session({"osca admin", "med admin", "health center", "super admin"})
     if error:
         return error
     reports = emergency_reports
     try:
+        role = str(admin.get("role") or "").strip().lower()
+        assigned_center_id = None
+        assigned_center_name = str(admin.get("healthCenter") or "").strip()
+        assigned_center_address = None
+        if role in HEALTH_CENTER_STAFF_ROLES:
+            admin, assigned_center_id, assignment_error = require_assigned_health_center_staff()
+            if assignment_error:
+                return assignment_error
+            assigned_center_name = str(admin.get("healthCenter") or "").strip()
+            if not assigned_center_name:
+                center = _active_health_center_by_id(assigned_center_id)
+                assigned_center_name = str((center or {}).get("name") or "")
+            else:
+                center = next((
+                    item for item in _health_center_records(active_only=False)
+                    if str(item.get("id") or "") == assigned_center_id
+                ), None)
+            assigned_center_address = str((center or {}).get("address") or "")
         if report_id is None:
             offset = max(0, request.args.get("offset", default=0, type=int))
             query = {
-                "select": f"{reports.SUMMARY},reporter:details->>reporter", "status": "neq.Closed",
-                "order": "created_at.desc,id.desc", "limit": "26", "offset": str(offset),
+                "select": f"{reports.SUMMARY},reporter:details->>reporter,report_health_center_id:details->>healthCenterId,registered_address:details->>registered_address,resident:users(address,address_specification)",
+                "status": "neq.Closed", "order": "created_at.desc,id.desc",
+                "limit": "26" if role not in HEALTH_CENTER_STAFF_ROLES else "100",
+                "offset": str(offset) if role not in HEALTH_CENTER_STAFF_ROLES else "0",
             }
-            role = str(admin.get("role") or "").strip().lower()
-            if role == "med admin":
+            if role in HEALTH_CENTER_STAFF_ROLES:
                 query["details->>category"] = f"in.({','.join(sorted(reports.MEDICAL_CATEGORIES))})"
+            elif role == "super admin":
+                query.pop("status", None)
             else:
                 query["details->>category"] = f"not.in.({','.join(sorted(reports.MEDICAL_CATEGORIES))})"
+            if role in HEALTH_CENTER_STAFF_ROLES:
+                accessible = []
+                source_offset = 0
+                exhausted = False
+                while len(accessible) < offset + 26 and not exhausted:
+                    query["offset"] = str(source_offset)
+                    page = supabase_rest("GET", reports.TABLE, params=query) or []
+                    for row in page:
+                        authorization_view = {
+                            **row,
+                            "resident": row.get("resident"),
+                            "details": {
+                                "category": row.get("category"),
+                                "healthCenterId": row.get("report_health_center_id"),
+                                "registered_address": row.get("registered_address"),
+                            },
+                        }
+                        if reports.staff_can_access_report(role, authorization_view) and reports.report_is_for_assigned_center(
+                            authorization_view, assigned_center_id, assigned_center_name, assigned_center_address,
+                        ):
+                            row.pop("report_health_center_id", None)
+                            row.pop("registered_address", None)
+                            row.pop("resident", None)
+                            accessible.append(row)
+                    exhausted = len(page) < 100
+                    source_offset += len(page)
+                return jsonify({
+                    "reports": accessible[offset:offset + 25],
+                    "hasMore": len(accessible) > offset + 25 or not exhausted,
+                    "categories": reports.CATEGORIES,
+                })
             rows = supabase_rest("GET", reports.TABLE, params=query) or []
             rows = [row for row in rows if reports.staff_can_access_report(role, row)]
+            for row in rows:
+                row.pop("report_health_center_id", None)
+                row.pop("registered_address", None)
+                row.pop("resident", None)
             return jsonify({"reports": rows[:25], "hasMore": len(rows) > 25, "categories": reports.CATEGORIES})
         params = {"id": f"eq.{report_id}"}
-        rows = supabase_rest("GET", reports.TABLE, params=params)
+        rows = supabase_rest("GET", reports.TABLE, params={**params, "select": "*,resident:users(address,address_specification)"})
         if not rows:
             return jsonify({"message": "Hindi makita ang report."}), 404
         report = rows[0]
         if not reports.staff_can_access_report(admin.get("role"), report):
             return jsonify({"message": "Hindi makita ang report."}), 404
+        if role in HEALTH_CENTER_STAFF_ROLES and not reports.report_is_for_assigned_center(
+            report, assigned_center_id, assigned_center_name, assigned_center_address,
+        ):
+            return jsonify({"message": "Hindi makita ang report."}), 404
+        report.pop("resident", None)
         if request.method == "GET":
             details = report.get("details") if isinstance(report.get("details"), dict) else {}
             details["attachments"] = reports.signed_attachments(details.get("attachments", []))
@@ -1868,9 +2410,29 @@ def resident_checkup_appointments():
         rows = supabase_rest("GET", appointments.TABLE, params=params)
         latest = rows[0] if rows else None
         if request.method == "GET":
+            centers = _health_center_records(active_only=False)
+            center_names = {
+                str(center.get("id")): str(center.get("name"))
+                for center in centers
+                if center.get("id") and center.get("name")
+            }
+            if latest:
+                latest["center_name"] = center_names.get(
+                    str(latest.get("center_id") or ""),
+                    checkup_appointments.legacy_center_name(latest.get("center_id")),
+                )
             return jsonify({
                 "appointment": latest,
-                "centers": appointments.centers(),
+                "centers": [
+                    {
+                        "id": center["id"],
+                        "name": center["name"],
+                        "address": center.get("address") or "",
+                        "area": center.get("address") or "",
+                    }
+                    for center in centers
+                    if center.get("id") and center.get("name") and center.get("is_active")
+                ],
                 "eligibilityMessage": senior_service_eligibility_message(profile, supabase_rest),
             })
         if latest and latest["status"] in appointments.OPEN:
@@ -1881,14 +2443,21 @@ def resident_checkup_appointments():
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             raise ValueError("Pakikumpleto ang check-up form.")
-        center_id = data.get("centerId")
-        if not isinstance(center_id, str) or center_id not in appointments.CENTERS:
+        requested_center_id = data.get("centerId")
+        if not isinstance(requested_center_id, str):
             raise ValueError("Piliin ang health center para sa barangay mo.")
+        center = _active_health_center_by_id(requested_center_id)
+        if not center:
+            raise ValueError("Piliin ang isang aktibong health center.")
+        center_id = str(center["id"])
         details = appointments.patient_details(data)
         details["dateOfBirth"] = profile["dob"]
+        app.logger.info("TEMP check-up appointment center_id=%s", center_id)
         try:
             rows = supabase_rest("POST", appointments.TABLE, params={"select": appointments.SUMMARY}, payload={
-                "user_id": profile["id"], "center_id": center_id, "details": details,
+                "user_id": profile["id"],
+                "center_id": center_id,
+                "details": details,
             })
         except RuntimeError:
             existing = supabase_rest("GET", appointments.TABLE, params={**params, "status": "in.(Pending,Confirmed)"})
@@ -1912,24 +2481,54 @@ def resident_checkup_appointments():
 def staff_checkup_appointments(appointment_id):
     if request.method == "OPTIONS":
         return "", 204
-    admin, error = require_admin_session({"med admin"})
+    admin, assigned_center_id, error = require_assigned_health_center_staff(allow_super_admin=True)
     if error:
         return error
+    role = str(admin.get("role") or "").strip().lower()
+    if role == "super admin" and request.method == "PATCH":
+        return jsonify({"message": "Super Admin can view check-up appointments but cannot update them."}), 403
+    center_scope = _checkup_center_scope(assigned_center_id, admin.get("healthCenter"))
     appointments = checkup_appointments
     try:
         if appointment_id is None:
             offset = max(0, request.args.get("offset", default=0, type=int))
-            rows = supabase_rest("GET", appointments.TABLE, params={
+            query = {
                 "select": f"{appointments.SUMMARY},name:details->>name", "status": "in.(Pending,Confirmed)",
                 "order": "created_at.asc,id.asc", "limit": "26", "offset": str(offset),
-            }) or []
-            return jsonify({"appointments": rows[:25], "hasMore": len(rows) > 25, "centers": appointments.centers()})
+            }
+            if center_scope:
+                query["center_id"] = f"in.({','.join(center_scope)})"
+            rows = supabase_rest("GET", appointments.TABLE, params=query) or []
+            center_names = {
+                str(center.get("id")): str(center.get("name") or "")
+                for center in _health_center_records(active_only=False)
+                if center.get("id")
+            }
+            for row in rows:
+                row["center_name"] = center_names.get(str(row.get("center_id") or "")) or checkup_appointments.legacy_center_name(row.get("center_id"))
+            centers = [center for center in _active_health_centers() if center.get("id") and center.get("name")]
+            if assigned_center_id:
+                centers = [center for center in centers if str(center.get("id")) == assigned_center_id]
+            return jsonify({
+                "appointments": rows[:25],
+                "hasMore": len(rows) > 25,
+                "centers": [
+                    {"id": center["id"], "name": center["name"], "area": center.get("address") or ""}
+                    for center in centers
+                ],
+            })
         params = {"id": f"eq.{appointment_id}"}
+        if center_scope:
+            params["center_id"] = f"in.({','.join(center_scope)})"
         rows = supabase_rest("GET", appointments.TABLE, params=params)
         if not rows:
             return jsonify({"message": "Hindi makita ang appointment."}), 404
         current = rows[0]
         if request.method == "GET":
+            current["center_name"] = next((
+                str(center.get("name")) for center in _health_center_records(active_only=False)
+                if str(center.get("id") or "") == str(current.get("center_id") or "")
+            ), None) or checkup_appointments.legacy_center_name(current.get("center_id"))
             return jsonify({"appointment": current})
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -1967,17 +2566,25 @@ def staff_checkup_appointments(appointment_id):
 def staff_checkup_records():
     if request.method == "OPTIONS":
         return ("", 204)
-    _, error = require_admin_session({"med admin"})
+    admin, assigned_center_id, error = require_assigned_health_center_staff(allow_super_admin=True)
     if error:
         return error
-    centers = {center[0]: name for center, (name, _) in checkup_appointments.CENTERS.items()}
+    center_scope = _checkup_center_scope(assigned_center_id, admin.get("healthCenter"))
     try:
+        center_names = {
+            str(center.get("id")): str(center.get("name"))
+            for center in _health_center_records(active_only=False)
+            if center.get("id") and center.get("name")
+        }
         records = []
         while True:
-            page = supabase_rest("GET", checkup_appointments.TABLE, params={
+            query = {
                 "select": "id,center_id,status,scheduled_at,review_note,created_at,details",
                 "order": "created_at.desc,id.desc", "limit": "100", "offset": str(len(records)),
-            }) or []
+            }
+            if center_scope:
+                query["center_id"] = f"in.({','.join(center_scope)})"
+            page = supabase_rest("GET", checkup_appointments.TABLE, params=query) or []
             records.extend(page)
             if len(page) < 100:
                 break
@@ -1987,7 +2594,12 @@ def staff_checkup_records():
             result.append({
                 "id": row.get("id"),
                 "name": str(details.get("name") or "Senior citizen"),
-                "center": centers.get(row.get("center_id"), row.get("center_id") or "Health center"),
+                "center": center_names.get(
+                    str(row.get("center_id") or ""),
+                    checkup_appointments.legacy_center_name(row.get("center_id"))
+                    or row.get("center_id")
+                    or "Health center",
+                ),
                 "status": row.get("status") or "Pending",
                 "scheduled_at": row.get("scheduled_at"),
                 "created_at": row.get("created_at"),
@@ -2191,7 +2803,8 @@ def osca_document_application(service):
             applicant["beneficiary"] = beneficiary.strip()
         try:
             payload = {
-                "user_id": profile["id"], "request_type": request_type,
+                "user_id": profile["id"],
+                "request_type": request_type,
                 "applicant": applicant,
                 "attachments": attachments,
             }
@@ -2373,10 +2986,23 @@ def admin_service_records():
         session, status = current_session()
         if status != 200:
             return session, status
-        role = str(session.get_json()["user"].get("role") or "").strip().lower()
-        if role not in {"osca admin", "super admin"}:
+        profile = session.get_json().get("user", {})
+        role = str(profile.get("role") or "").strip().lower()
+        if role not in {"osca admin", "super admin", "med admin"}:
             return jsonify({"message": "Administrator access is required."}), 403
-        return jsonify({"records": service_records(supabase_rest, SUPABASE_USERS_TABLE)}), 200
+        if role == "med admin":
+            try:
+                assigned_center_id = str(UUID(str(profile.get("healthCenterId") or "")))
+            except (TypeError, ValueError):
+                return jsonify({"message": "A health center must be assigned to this account."}), 403
+            records = service_records(
+                supabase_rest,
+                SUPABASE_USERS_TABLE,
+                health_center_id=assigned_center_id,
+            )
+        else:
+            records = service_records(supabase_rest, SUPABASE_USERS_TABLE)
+        return jsonify({"records": records}), 200
     except RuntimeError as exc:
         return jsonify({"message": str(exc)}), 500
 
@@ -3309,10 +3935,12 @@ def import_senior_table():
         return jsonify({"message": f"Import failed while {import_stage}. The workbook may be valid; please try again or contact the administrator."}), status
 
 
-@app.route("/api/admin/users", methods=["GET", "OPTIONS"])
+@app.route("/api/admin/users", methods=["GET", "POST", "OPTIONS"])
 def admin_users():
     if request.method == "OPTIONS":
         return ("", 204)
+    if request.method == "POST":
+        return create_admin_user()
     actor, error = require_admin_session({"osca admin", "super admin"})
     if error:
         return error
@@ -3418,6 +4046,101 @@ def admin_senior_health_distribution():
         return jsonify({"message": "Hindi ma-load ang grouped senior health maps ngayon."}), 503
 
 
+def create_admin_user():
+    actor, error = require_admin_session({"super admin"})
+    if error:
+        return error
+
+    data = request.get_json(silent=True) or {}
+    full_name = str(data.get("fullName") or "").strip()
+    if full_name:
+        first_name, last_name = _split_full_name(full_name)
+    else:
+        first_name = str(data.get("firstName") or "").strip()
+        last_name = str(data.get("lastName") or "").strip()
+        full_name = " ".join(part for part in (first_name, last_name) if part)
+
+    email = str(data.get("email") or "").strip().lower()
+    contact = _normalize_ph_phone(str(data.get("contact") or ""))
+    role = _normalize_managed_role(data.get("role"))
+
+    if not full_name or not first_name:
+        return jsonify({"message": "Full name is required."}), 400
+    if not email or not _ADMIN_EMAIL_RE.fullmatch(email):
+        return jsonify({"message": "Please enter a valid email address."}), 400
+    if not contact:
+        return jsonify({"message": "Enter a valid Philippine mobile number."}), 400
+    if role not in MANAGED_ROLES:
+        return jsonify({"message": "Please select a valid user role."}), 400
+
+    medical_designation, health_center_id, health_center_name, medical_error = _validate_medical_fields(
+        role,
+        data.get("medicalDesignation"),
+        data.get("healthCenterId"),
+        health_center_name_raw=data.get("healthCenter"),
+        require_complete=(role in HEALTH_CENTER_STAFF_ROLES),
+    )
+    if medical_error:
+        return jsonify({"message": medical_error}), 400
+
+    try:
+        ensure_users_table()
+        existing = supabase_rest(
+            "GET",
+            SUPABASE_USERS_TABLE,
+            params={"select": "id", "email": f"eq.{email}", "limit": "1"},
+        )
+        if existing:
+            return jsonify({"message": "Email is already registered."}), 409
+
+        created = supabase_rest(
+            "POST",
+            SUPABASE_USERS_TABLE,
+            payload={
+                "first_name": first_name,
+                "last_name": last_name,
+                "dob": str(data.get("dob") or "1990-01-01").strip(),
+                "contact": contact,
+                "address": str(data.get("address") or "Pateros").strip(),
+                "email": email,
+                "password_hash": generate_password_hash(secrets.token_urlsafe(48)),
+                "password_setup_required": True,
+                "role": role,
+                "status": "Active",
+                "medical_designation": medical_designation,
+                "health_center": health_center_name,
+                "health_center_id": health_center_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+            prefer_return=True,
+        )
+    except RuntimeError as exc:
+        return jsonify({"message": str(exc)}), 500
+
+    user = created[0] if isinstance(created, list) and created else {}
+    try:
+        request_account_setup_link(user)
+    except (RuntimeError, ValueError) as exc:
+        try:
+            if user.get("id") is not None:
+                supabase_rest("DELETE", SUPABASE_USERS_TABLE, params={"id": f"eq.{user['id']}"})
+        except RuntimeError:
+            app.logger.exception("Could not roll back admin-created account after verification email failed")
+        return jsonify({"message": str(exc) or "Could not send the account verification email. Please try again."}), 503
+
+    write_audit_log(actor, "created user account", "user", user.get("id"), {
+        "email": email,
+        "role": role,
+        "medicalDesignation": medical_designation,
+        "healthCenter": health_center_name,
+        "healthCenterId": health_center_id,
+    })
+    return jsonify({
+        "message": "User account created. A verification link was sent to their email.",
+        "user": _serialize_user(user),
+    }), 201
+
+
 @app.route("/api/admin/users/<int:user_id>", methods=["PATCH", "DELETE", "OPTIONS"])
 def manage_admin_user(user_id):
     if request.method == "OPTIONS":
@@ -3447,14 +4170,57 @@ def manage_admin_user(user_id):
                 return jsonify({"message": "Invalid account status."}), 400
             payload["status"] = status
         if "role" in data:
-            role = str(data["role"]).strip().lower()
+            role = _normalize_managed_role(data["role"])
             if role not in MANAGED_ROLES:
                 return jsonify({"message": "Invalid user role."}), 400
             payload["role"] = role
+
+        current_role = _normalize_managed_role(target.get("role") or "user")
+        effective_role = payload.get("role", current_role)
+        medical_fields_provided = (
+            "medicalDesignation" in data
+            or "healthCenterId" in data
+            or "healthCenter" in data
+        )
+        role_changed = "role" in payload and payload["role"] != current_role
+
+        if effective_role in HEALTH_CENTER_STAFF_ROLES:
+            if medical_fields_provided or role_changed:
+                medical_designation, health_center_id, health_center_name, medical_error = _validate_medical_fields(
+                    effective_role,
+                    data.get("medicalDesignation") if "medicalDesignation" in data else None,
+                    data.get("healthCenterId") if "healthCenterId" in data else None,
+                    health_center_name_raw=data.get("healthCenter") if "healthCenter" in data else None,
+                    existing=target,
+                    require_complete=True,
+                )
+                if medical_error:
+                    return jsonify({"message": medical_error}), 400
+                payload["medical_designation"] = medical_designation
+                payload["health_center"] = health_center_name
+                payload["health_center_id"] = health_center_id
+        elif medical_fields_provided:
+            _, _, _, medical_error = _validate_medical_fields(
+                effective_role,
+                data.get("medicalDesignation"),
+                data.get("healthCenterId"),
+                health_center_name_raw=data.get("healthCenter"),
+                require_complete=False,
+            )
+            if medical_error:
+                return jsonify({"message": medical_error}), 400
+            payload["medical_designation"] = None
+            payload["health_center"] = None
+            payload["health_center_id"] = None
+        elif role_changed and current_role in HEALTH_CENTER_STAFF_ROLES:
+            payload["medical_designation"] = None
+            payload["health_center"] = None
+            payload["health_center_id"] = None
+
         if not payload:
             return jsonify({"message": "No account changes were provided."}), 400
         updated = supabase_rest("PATCH", SUPABASE_USERS_TABLE, params={"id": f"eq.{user_id}"},
-                                payload=payload)
+                                payload=payload, prefer_return=True)
         write_audit_log(actor, "updated user account", "user", user_id, {
             "email": target.get("email"), "changes": payload,
         })
@@ -3593,11 +4359,9 @@ def admin_transactions():
             "financial_assistance": {"medical": "Medical assistance", "burial": "Burial assistance"},
         }
         center_names = {
-            "sanchez": "Mayor Juan R. Sanchez Health Center",
-            "masikap": "Masikap Health Center",
-            "de-borja": "Quintin de Borja Health Center",
-            "flores": "Mayor Moises R. Flores Health Center",
-            "salonga": "Mayor Delfin C. Salonga Health Center",
+            str(center.get("id")): str(center.get("name"))
+            for center in _health_center_records(active_only=False)
+            if center.get("id") and center.get("name")
         }
         for row in records:
             category_key = row.get("category")
@@ -3632,7 +4396,11 @@ def admin_transactions():
             elif category_key == "checkup":
                 details = row.get("details") if isinstance(row.get("details"), dict) else {}
                 row["transaction_details"] = {
-                    "center": center_names.get(row.get("center_id"), row.get("center_id")),
+                    "center": center_names.get(
+                        str(row.get("center_id") or ""),
+                        checkup_appointments.legacy_center_name(row.get("center_id"))
+                        or row.get("center_id"),
+                    ),
                     "scheduled_at": row.get("scheduled_at"),
                     "reason": details.get("reasonForConsultation"),
                     "review_note": row.get("review_note"),
@@ -3831,17 +4599,60 @@ def osca_service_feedback():
 def medical_checkup_feedback():
     if request.method == "OPTIONS":
         return ("", 204)
-    _, error = require_admin_session({"med admin"})
+    admin, assigned_center_id, error = require_assigned_health_center_staff(allow_super_admin=True)
     if error:
         return error
+    center_scope = _checkup_center_scope(assigned_center_id, admin.get("healthCenter"))
     try:
+        appointments_by_id = {}
+        while True:
+            query = {
+                "select": "id,user_id,center_id,details,status,scheduled_at,created_at",
+                "order": "id.asc",
+                "limit": "1000",
+                "offset": str(len(appointments_by_id)),
+            }
+            if center_scope:
+                query["center_id"] = f"in.({','.join(center_scope)})"
+            page = supabase_rest("GET", checkup_appointments.TABLE, params=query) or []
+            appointments_by_id.update({
+                str(row["id"]): row for row in page if row.get("id")
+            })
+            if len(page) < 1000:
+                break
+        if not appointments_by_id:
+            return jsonify({"feedback": []}), 200
         rows = supabase_rest("GET", "service_feedback", params={
             "select": "*,users(first_name,last_name,email)",
             "service_key": "eq.checkup",
+            "service_record_id": f"in.({','.join(appointments_by_id)})",
             "order": "created_at.desc",
             "limit": "1000",
         })
-        response = jsonify({"feedback": analyze_feedback_sentiment(rows)})
+        center_names = {
+            str(center.get("id")): str(center.get("name"))
+            for center in _health_center_records(active_only=False)
+            if center.get("id") and center.get("name")
+        }
+        feedback = []
+        for row in rows or []:
+            appointment = appointments_by_id.get(str(row.get("service_record_id") or ""))
+            if not appointment or str(row.get("user_id")) != str(appointment.get("user_id")):
+                continue
+            details = appointment.get("details") if isinstance(appointment.get("details"), dict) else {}
+            center_id = str(appointment.get("center_id") or "")
+            row["appointment"] = {
+                "id": appointment.get("id"),
+                "name": details.get("name") or "",
+                "center": center_names.get(center_id)
+                or checkup_appointments.legacy_center_name(center_id)
+                or center_id,
+                "status": appointment.get("status"),
+                "scheduled_at": appointment.get("scheduled_at"),
+                "created_at": appointment.get("created_at"),
+            }
+            feedback.append(row)
+        response = jsonify({"feedback": analyze_feedback_sentiment(feedback)})
         response.headers["Cache-Control"] = "no-store"
         return response, 200
     except RuntimeError as exc:
@@ -3971,14 +4782,16 @@ def announcements():
     if active_from and active_until and str(active_until) < str(active_from):
         return jsonify({"message": "The active until date must be after the active from date."}), 400
     try:
-        created = supabase_rest("POST", "rpc/replace_announcement", payload={
-            "p_title": title, "p_body": body, "p_image_url": image_url,
-            "p_published": published, "p_created_by": user["id"],
-        })
+        created = supabase_rest("POST", "announcements", payload={
+            "title": title,
+            "body": body,
+            "image_url": image_url,
+            "published": published,
+            "created_by": user["id"],
+            "active_from": active_from,
+            "active_until": active_until,
+        }, prefer_return=True)
         announcement = created[0] if isinstance(created, list) and created else created
-        if active_from or active_until:
-            supabase_rest("PATCH", "announcements", params={"id": f"eq.{announcement['id']}"},
-                          payload={"active_from": active_from, "active_until": active_until})
         if published:
             _queue_announcement_push(announcement)
         return jsonify({"announcement": announcement}), 201
@@ -4274,7 +5087,7 @@ def submit_service_feedback():
         rating = int(payload.get("rating"))
     except (TypeError, ValueError):
         return jsonify({"message": "Choose a rating from 1 to 5 stars."}), 400
-    comments = str(payload.get("comments") or "").strip()
+    comments = mask_bad_words(str(payload.get("comments") or "").strip())
     if rating < 1 or rating > 5:
         return jsonify({"message": "Choose a rating from 1 to 5 stars."}), 400
     if not comments or len(comments) > 2000:
@@ -4391,7 +5204,7 @@ def community_posts():
         if request.method == "POST":
             data = request.get_json(silent=True) or {}
             title = str(data.get("title") or "").strip()
-            body = str(data.get("body") or "").strip()
+            body = mask_bad_words(str(data.get("body") or "").strip())
             if not body:
                 return jsonify({"message": "A message is required."}), 400
             if not title:
@@ -4659,7 +5472,7 @@ def update_community_post(post_id):
         if request.method == "DELETE":
             supabase_rest("DELETE", "community_posts", params={"id": f"eq.{post_id}"})
             return jsonify({"message": "Post deleted."}), 200
-        body = str((request.get_json(silent=True) or {}).get("body") or "").strip()
+        body = mask_bad_words(str((request.get_json(silent=True) or {}).get("body") or "").strip())
         if not body:
             return jsonify({"message": "A message is required."}), 400
         updated = supabase_rest("PATCH", "community_posts", params={"id": f"eq.{post_id}"}, payload={
@@ -4677,7 +5490,7 @@ def create_community_comment(post_id):
     user, error = require_admin_session({"user", "senior", "senior citizen", *ADMIN_ROLES})
     if error:
         return error
-    body = str((request.get_json(silent=True) or {}).get("body") or "").strip()
+    body = mask_bad_words(str((request.get_json(silent=True) or {}).get("body") or "").strip())
     if not body:
         return jsonify({"message": "A comment is required."}), 400
     try:
@@ -4702,7 +5515,7 @@ def update_community_comment(comment_id):
         if request.method == "DELETE":
             supabase_rest("DELETE", "community_comments", params={"id": f"eq.{comment_id}"})
             return jsonify({"message": "Comment deleted."}), 200
-        body = str((request.get_json(silent=True) or {}).get("body") or "").strip()
+        body = mask_bad_words(str((request.get_json(silent=True) or {}).get("body") or "").strip())
         if not body:
             return jsonify({"message": "A comment is required."}), 400
         updated = supabase_rest("PATCH", "community_comments", params={"id": f"eq.{comment_id}"}, payload={
@@ -4747,7 +5560,7 @@ def toggle_community_like(post_id):
 @app.route("/api/assistant/chat", methods=["POST", "OPTIONS"])
 def assistant_chat():
     """
-    Conversational AI Assistant (Kuya A / Lolo Aurea).
+    Conversational AI Assistant (Kuya A / Lolo Pat).
     """
     if request.method == "OPTIONS":
         return ("", 204)
@@ -4820,7 +5633,7 @@ def assistant_identify_image():
 
 
 # ---------------------------------------------------------------------------
-# LOLO AUREA — Register AI Companion Routes (Phase 2+)
+# LOLO PAT — Register AI Companion Routes (Phase 2+)
 # ---------------------------------------------------------------------------
 
 register_lolo_routes(app)
@@ -4833,7 +5646,7 @@ register_lolo_routes(app)
 if __name__ == "__main__":
 
     print("[AUREA] Starting backend...")
-    print("[AUREA] LOLO AUREA AI Companion routes registered.")
+    print("[AUREA] LOLO PAT AI Companion routes registered.")
 
     try:
 
